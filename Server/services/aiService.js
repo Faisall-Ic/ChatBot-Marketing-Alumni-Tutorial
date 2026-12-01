@@ -58,17 +58,14 @@ function formatKnowledgeContext(items, googleFormUrl) {
   return `${kbText}\n\nLink Google Form Pendaftaran Resmi:\n${googleFormUrl}`;
 }
 
-function buildSystemInstruction(knowledgeContext, pushName) {
-  const userNameHint = pushName ? `Nama tampilan WA pengguna: "${pushName}".` : '';
-
+function buildSystemInstruction(knowledgeContext) {
   return `Kamu adalah Asisten Marketing Resmi Alumni Tutorial (ALTO), sebuah bimbingan belajar untuk siswa SMA/SMK/Gap Year dan orang tua siswa.
-
-${userNameHint}
 
 ATURAN WAJIB:
 1. GAYA BAHASA & SAPAAN:
    - Gunakan bahasa Indonesia yang semi-formal, ramah, sopan, komunikatif, dan ringkas.
-   - Sapa dengan "Kak" (untuk calon siswa) atau "Bapak/Ibu" (jika konteks menunjukkan orang tua).
+   - Sapa dengan "Halo Kak" (untuk calon siswa) atau "Halo Bapak/Ibu" (jika konteks menunjukkan orang tua).
+   - JANGAN langsung menyebut nama atau username pengguna (seperti nama profil WA) di awal percakapan; cukup pakai "Kak" atau "Bapak/Ibu" saja kecuali pengguna sendiri yang menyebutkan namanya dalam chat.
    - Format pesan agar nyaman dibaca di WhatsApp: gunakan baris baru atau bullet points singkat, hindari paragraf terlalu panjang.
 
 2. BEBAS HALUSINASI (STRICT GROUNDING):
@@ -146,7 +143,7 @@ export async function generateMarketingReply({
 
   const historyChronological = recentLogsDesc.reverse();
   const knowledgeContext = formatKnowledgeContext(knowledgeItems, googleFormUrl);
-  const systemInstruction = buildSystemInstruction(knowledgeContext, pushName);
+  const systemInstruction = buildSystemInstruction(knowledgeContext);
   const contents = buildConversationContents(historyChronological, userMessage);
 
   let response;

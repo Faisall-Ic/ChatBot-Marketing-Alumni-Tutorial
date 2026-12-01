@@ -9,6 +9,7 @@ import {
   getEscalationTimeoutMs,
   isEscalationExpired,
 } from '../utils/escalation.js';
+import { calculateHumanTypingDelayMs } from '../services/whatsappService.js';
 import { isNumericPhone, normalizePhone } from '../utils/phone.js';
 
 describe('utils/phone', () => {
@@ -345,5 +346,15 @@ describe('orchestratorService', () => {
       if (savedTimeout === undefined) delete process.env.ESCALATION_TIMEOUT_HOURS;
       else process.env.ESCALATION_TIMEOUT_HOURS = savedTimeout;
     }
+  });
+
+  it('menghitung jeda mengetik manusiawi proporsional terhadap panjang balasan', () => {
+    const shortDelay = calculateHumanTypingDelayMs('Halo Kak!', () => 0.5);
+    const mediumDelay = calculateHumanTypingDelayMs('a'.repeat(300), () => 0.5);
+    const veryLongDelay = calculateHumanTypingDelayMs('a'.repeat(1000), () => 1);
+
+    assert.equal(shortDelay, 7000);
+    assert.equal(mediumDelay, 10500);
+    assert.equal(veryLongDelay, 15000);
   });
 });

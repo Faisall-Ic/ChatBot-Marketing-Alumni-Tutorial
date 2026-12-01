@@ -1,20 +1,29 @@
+import dns from 'node:dns';
 import fs from 'node:fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import {
+  Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeWASocket,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 
+dns.setDefaultResultOrder('ipv4first');
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUTH_DIR = path.resolve(__dirname, '../auth_info_baileys');
 const RECONNECT_DELAY_MS = 3000;
-const TYPING_MIN_MS = 1200;
-const TYPING_MAX_MS = 1800;
+const PRE_TYPING_MIN_MS = 800;
+const PRE_TYPING_MAX_MS = 1500;
+const TYPING_MIN_MS = 7000;
+const TYPING_MAX_MS = 15000;
+const TYPING_MS_PER_CHAR = 35;
+const TYPING_JITTER_MS = 1000;
 
 const WRAPPER_KEYS = [
   'ephemeralMessage',
@@ -109,7 +118,22 @@ function resolveTargetJid(target) {
 }
 
 /**
- * Mengirim pesan teks WhatsApp dengan simulasi pengetikan alami (composing -> jeda -> paused -> send).
+ * Menghitung durasi simulasi mengetik (ms) secara alami (7–15 detik) berdasarkan panjang pesan
+ * dengan variasi acak agar balasan terasa seperti diketik langsung oleh admin manusia.
+ */
+export function calculateHumanTypingDelayMs(text = '', randomFn = Math.random) {
+  const length = typeof text === 'string' ? text.trim().length : 0;
+  const baseMs = Math.min(
+    TYPING_MAX_MS,
+    Math.max(TYPING_MIN_MS, length * TYPING_MS_PER_CHAR)
+  );
+  const jitter = Math.round((randomFn() * 2 - 1) * TYPING_JITTER_MS);
+  return Math.min(TYPING_MAX_MS, Math.max(TYPING_MIN_MS, baseMs + jitter));
+}
+
+/**
+ * Mengirim pesan teks WhatsApp dengan simulasi pengetikan alami
+ * (jeda baca singkat -> composing -> jeda proporsional panjang teks -> paused -> send).
  * @param {string} target Nomor HP, key LID, atau JID WhatsApp tujuan
  * @param {string} text Isi pesan teks
  */
@@ -119,9 +143,12 @@ export async function sendWhatsAppMessage(target, text) {
   }
 
   const jid = resolveTargetJid(target);
-  const typingMs =
-    TYPING_MIN_MS + Math.floor(Math.random() * (TYPING_MAX_MS - TYPING_MIN_MS + 1));
+  const preTypingMs =
+    PRE_TYPING_MIN_MS +
+    Math.floor(Math.random() * (PRE_TYPING_MAX_MS - PRE_TYPING_MIN_MS + 1));
+  const typingMs = calculateHumanTypingDelayMs(text);
 
+  await delay(preTypingMs);
   await activeSock.sendPresenceUpdate('composing', jid);
   await delay(typingMs);
   await activeSock.sendPresenceUpdate('paused', jid);
@@ -259,6 +286,32 @@ function scheduleReconnect() {
   }, RECONNECT_DELAY_MS);
 }
 
+async function resolveWaVersion() {
+  try {
+    const webRes = await fetchLatestWaWebVersion({
+      signal: AbortSignal.timeout(6000),
+    });
+    if (webRes?.isLatest && webRes?.version) {
+      return webRes.version;
+    }
+  } catch {
+    // Abaikan jika web.whatsapp.com timeout, lanjut fallback ke repo Baileys.
+  }
+
+  try {
+    const repoRes = await fetchLatestBaileysVersion({
+      signal: AbortSignal.timeout(5000),
+    });
+    if (repoRes?.version) {
+      return repoRes.version;
+    }
+  } catch {
+    // Biarkan Baileys memakai versi bawaan jika keduanya tidak terjangkau.
+  }
+
+  return undefined;
+}
+
 async function connectSocket() {
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -266,10 +319,11 @@ async function connectSocket() {
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
+  const version = await resolveWaVersion();
 
   const sock = makeWASocket({
     auth: state,
+    browser: Browsers.macOS('Chrome'),
     logger: pino({ level: 'silent' }),
     ...(version ? { version } : {}),
   });
@@ -329,8 +383,9 @@ async function connectSocket() {
         return;
       }
 
+      const errMsg = lastDisconnect?.error?.message;
       console.warn(
-        `[WhatsApp] Koneksi terputus (kode: ${statusCode ?? 'unknown'}). Mencoba sambung ulang dalam ${RECONNECT_DELAY_MS / 1000} detik...`
+        `[WhatsApp] Koneksi terputus (kode: ${statusCode ?? 'unknown'}${errMsg ? ` - ${errMsg}` : ''}). Mencoba sambung ulang dalam ${RECONNECT_DELAY_MS / 1000} detik...`
       );
       scheduleReconnect();
     }
