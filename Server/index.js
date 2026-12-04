@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import cors from 'cors';
@@ -7,6 +8,7 @@ import mongoose from 'mongoose';
 import { connectDB } from './config/db.js';
 import { dashboardAuth } from './middlewares/apiKeyAuth.js';
 import authRoutes from './routes/authRoutes.js';
+import botRoutes from './routes/botRoutes.js';
 import knowledgeRoutes from './routes/knowledgeRoutes.js';
 import sessionRoutes from './routes/sessionRoutes.js';
 import waRoutes from './routes/waRoutes.js';
@@ -58,9 +60,18 @@ export function createApp() {
   });
 
   app.use('/api/auth', authRoutes);
+  app.use('/api/bot', dashboardAuth, botRoutes);
   app.use('/api/wa', dashboardAuth, waRoutes);
   app.use('/api/sessions', dashboardAuth, sessionRoutes);
   app.use('/api/knowledge', dashboardAuth, knowledgeRoutes);
+
+  const clientDistDir = path.resolve(__dirname, '../Client/dist');
+  if (fs.existsSync(clientDistDir)) {
+    app.use(express.static(clientDistDir));
+    app.get(/^(?!\/api(?:\/|$)).*/, (req, res) => {
+      res.sendFile(path.join(clientDistDir, 'index.html'));
+    });
+  }
 
   app.use((req, res) => {
     res.status(404).json({

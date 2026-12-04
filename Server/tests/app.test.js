@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { createApp } from '../index.js';
+import BotSetting from '../models/BotSetting.js';
 import ChatLog from '../models/ChatLog.js';
 import Session from '../models/Session.js';
 import { buildChatLogFilter } from '../services/aiService.js';
@@ -356,5 +357,64 @@ describe('orchestratorService', () => {
     assert.equal(shortDelay, 7000);
     assert.equal(mediumDelay, 10500);
     assert.equal(veryLongDelay, 15000);
+  });
+
+  it('GET dan PATCH /api/bot/status mengelola Master Switch AI Bot', async (t) => {
+    let currentEnabled = true;
+    t.mock.method(BotSetting, 'findOne', () => ({
+      lean: async () => ({
+        key: 'global',
+        isBotEnabled: currentEnabled,
+        updatedBy: 'admin',
+        updatedAt: new Date(),
+      }),
+    }));
+    t.mock.method(BotSetting, 'findOneAndUpdate', (_f, update) => {
+      currentEnabled = update.$set.isBotEnabled;
+      return {
+        lean: async () => ({
+          key: 'global',
+          isBotEnabled: currentEnabled,
+          updatedBy: update.$set.updatedBy,
+          updatedAt: update.$set.updatedAt,
+        }),
+      };
+    });
+
+    const saved = {
+      ADMIN_USERNAME: process.env.ADMIN_USERNAME,
+      ADMIN_PASSWORD: process.env.ADMIN_PASSWORD,
+      JWT_SECRET: process.env.JWT_SECRET,
+      DASHBOARD_API_KEY: process.env.DASHBOARD_API_KEY,
+    };
+    const app = createApp();
+    const srv = await new Promise((resolve) => {
+      const s = app.listen(0, () => resolve(s));
+    });
+
+    try {
+      delete process.env.ADMIN_USERNAME;
+      delete process.env.ADMIN_PASSWORD;
+      delete process.env.JWT_SECRET;
+      delete process.env.DASHBOARD_API_KEY;
+
+      const base = `http://127.0.0.1:${srv.address().port}`;
+      const getRes = await (await fetch(`${base}/api/bot/status`)).json();
+      assert.equal(getRes.data.isBotEnabled, true);
+
+      const patchRes = await fetch(`${base}/api/bot/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isBotEnabled: false }),
+      });
+      assert.equal(patchRes.status, 200);
+      assert.equal((await patchRes.json()).data.isBotEnabled, false);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      await new Promise((resolve) => srv.close(resolve));
+    }
   });
 });

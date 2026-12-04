@@ -1,3 +1,5 @@
+import mongoose from 'mongoose';
+import BotSetting from '../models/BotSetting.js';
 import ChatLog from '../models/ChatLog.js';
 import Session from '../models/Session.js';
 import { isEscalationExpired } from '../utils/escalation.js';
@@ -101,6 +103,13 @@ export async function handleIncomingMessage({
     const adminCheck = await handleAdminCommand({ senderPhone, text });
     if (adminCheck.handled) {
       return adminCheck.result;
+    }
+  }
+
+  if (mongoose.connection.readyState === 1) {
+    const botSetting = await BotSetting.findOne({ key: 'global' }).lean();
+    if (botSetting && botSetting.isBotEnabled === false) {
+      return null;
     }
   }
 
