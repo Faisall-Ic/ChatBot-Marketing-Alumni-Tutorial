@@ -6,6 +6,7 @@ import dotenv from 'dotenv';
 import mongoose from 'mongoose';
 import { connectDB } from '../config/db.js';
 import { handleIncomingMessage } from '../services/orchestratorService.js';
+import { parseAdminPhones } from '../utils/phone.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
@@ -24,11 +25,12 @@ async function main() {
   await connectDB();
 
   const testUserPhone = '628999000111';
-  const adminPhone = process.env.ADMIN_PHONE || '6285794974290';
+  const adminPhones = parseAdminPhones(process.env.ADMIN_PHONE || '6285113210365,6285158885269');
+  const primaryAdminPhone = adminPhones[0] || '6285113210365';
 
   console.log('\n=== SIMULATOR CHATBOT ALTO (TANPA WHATSAPP) ===');
   console.log(`Nomor user simulasi : ${testUserPhone}`);
-  console.log(`Nomor admin (.env)  : ${adminPhone}`);
+  console.log(`Nomor admin (.env)  : ${adminPhones.join(', ')}`);
   console.log('Perintah khusus simulator:');
   console.log('  /media          -> simulasi kirim gambar/stiker');
   console.log('  /admin <pesan>  -> kirim pesan sebagai admin (contoh: /admin !aktif 628999000111)');
@@ -47,7 +49,7 @@ async function main() {
         payload = { phone: testUserPhone, text: '', isMedia: true, pushName: 'Tester' };
       } else if (rawInput.startsWith('/admin ')) {
         payload = {
-          phone: adminPhone,
+          phone: primaryAdminPhone,
           text: rawInput.slice('/admin '.length).trim(),
           isMedia: false,
           pushName: 'Admin ALTO',
@@ -73,7 +75,7 @@ async function main() {
       }
 
       if (result.notifyAdminText) {
-        console.log(`--- [NOTIFIKASI KE ADMIN ${adminPhone}] ---`);
+        console.log(`--- [NOTIFIKASI KE ADMIN: ${adminPhones.join(', ')}] ---`);
         console.log(result.notifyAdminText);
         console.log('-------------------------------------------\n');
       }

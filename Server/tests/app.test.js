@@ -4,14 +4,19 @@ import { createApp } from '../index.js';
 import BotSetting from '../models/BotSetting.js';
 import ChatLog from '../models/ChatLog.js';
 import Session from '../models/Session.js';
-import { buildChatLogFilter } from '../services/aiService.js';
+import { buildChatLogFilter, buildSystemInstruction } from '../services/aiService.js';
 import { handleIncomingMessage } from '../services/orchestratorService.js';
 import {
   getEscalationTimeoutMs,
   isEscalationExpired,
 } from '../utils/escalation.js';
 import { calculateHumanTypingDelayMs } from '../services/whatsappService.js';
-import { isNumericPhone, normalizePhone } from '../utils/phone.js';
+import {
+  isAdminPhone,
+  isNumericPhone,
+  normalizePhone,
+  parseAdminPhones,
+} from '../utils/phone.js';
 
 describe('utils/phone', () => {
   it('menormalkan format 08xxx dan JID WhatsApp menjadi 628xxx', () => {
@@ -26,6 +31,16 @@ describe('utils/phone', () => {
     assert.equal(isNumericPhone('6285794974290'), true);
     assert.equal(isNumericPhone('1234567890@lid'), false);
     assert.equal(isNumericPhone('lid:1234567890'), false);
+  });
+
+  it('mem-parse beberapa nomor ADMIN_PHONE dipisah koma dengan normalisasi & deduplikasi', () => {
+    const parsed = parseAdminPhones('0851-1321-0365, 0851-5888-5269, 6285113210365');
+    assert.deepEqual(parsed, ['6285113210365', '6285158885269']);
+    assert.deepEqual(parseAdminPhones(''), []);
+
+    assert.equal(isAdminPhone('6285113210365', '0851-1321-0365,0851-5888-5269'), true);
+    assert.equal(isAdminPhone('085158885269', '0851-1321-0365,0851-5888-5269'), true);
+    assert.equal(isAdminPhone('081234567890', '0851-1321-0365,0851-5888-5269'), false);
   });
 });
 
@@ -196,6 +211,50 @@ describe('orchestratorService', () => {
     assert.ok(fakeSession.contextResetAt instanceof Date);
     assert.match(res.replyText, /6281234567890/);
     assert.equal(res.notifyAdminText, null);
+  });
+
+  it('memproses perintah !aktif dari kedua nomor saat ADMIN_PHONE berisi multi-admin', async (t) => {
+    process.env.ADMIN_PHONE = '0851-1321-0365, 0851-5888-5269';
+
+    let saveCount = 0;
+    const fakeSession = {
+      phone: '6281234567890',
+      status: 'escalated',
+      lastInteractionAt: new Date(0),
+      async save() {
+        saveCount += 1;
+      },
+    };
+
+    t.mock.method(Session, 'findOne', async ({ phone }) =>
+      phone === '6281234567890' ? fakeSession : null
+    );
+
+    const resAdmin1 = await handleIncomingMessage({
+      phone: '6285113210365',
+      text: '!aktif 081234567890',
+      isMedia: false,
+    });
+    assert.equal(saveCount, 1);
+    assert.match(resAdmin1.replyText, /6281234567890/);
+
+    fakeSession.status = 'escalated';
+    const resAdmin2 = await handleIncomingMessage({
+      phone: '6285158885269',
+      text: '!aktif 081234567890',
+      isMedia: false,
+    });
+    assert.equal(saveCount, 2);
+    assert.equal(fakeSession.status, 'active');
+    assert.match(resAdmin2.replyText, /6281234567890/);
+  });
+
+  it('menyertakan cakupan SMP-SMA, format WhatsApp rapi, dan aturan eskalasi lengkap di system prompt', () => {
+    const prompt = buildSystemInstruction('1. [program] Contoh');
+    assert.match(prompt, /SMP \(Kelas 7–9\), SMA \(Kelas 10–12\)/);
+    assert.match(prompt, /kerja sama, kemitraan, atau sponsor/i);
+    assert.match(prompt, /di luar operasional marketing/i);
+    assert.match(prompt, /DILARANG menggunakan format Markdown/i);
   });
 
   it('mengabaikan pesan ketika sesi user berstatus escalated dan tetap mencatat log', async (t) => {

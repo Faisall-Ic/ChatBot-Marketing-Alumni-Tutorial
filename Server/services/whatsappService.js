@@ -12,6 +12,7 @@ import {
   makeWASocket,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
+import { parseAdminPhones } from '../utils/phone.js';
 
 dns.setDefaultResultOrder('ipv4first');
 
@@ -259,14 +260,19 @@ async function handleSingleMessage(sock, msg) {
   }
 
   if (typeof response.notifyAdminText === 'string' && response.notifyAdminText.trim()) {
-    const adminPhone = normalizePhone(process.env.ADMIN_PHONE);
-    if (!adminPhone) {
+    const adminPhones = parseAdminPhones(process.env.ADMIN_PHONE || '');
+    if (adminPhones.length === 0) {
       console.warn('[WhatsApp] ADMIN_PHONE kosong/belum diisi; notifikasi admin dilewati.');
     } else {
-      try {
-        await sendWhatsAppMessage(adminPhone, response.notifyAdminText);
-      } catch (err) {
-        console.error('[WhatsApp] Gagal mengirim notifikasi ke admin:', err.message);
+      for (const adminPhone of adminPhones) {
+        try {
+          await sendWhatsAppMessage(adminPhone, response.notifyAdminText);
+        } catch (err) {
+          console.error(
+            `[WhatsApp] Gagal mengirim notifikasi ke admin (${adminPhone}):`,
+            err.message
+          );
+        }
       }
     }
   }

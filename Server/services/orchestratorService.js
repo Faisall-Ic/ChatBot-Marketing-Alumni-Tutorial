@@ -3,7 +3,7 @@ import BotSetting from '../models/BotSetting.js';
 import ChatLog from '../models/ChatLog.js';
 import Session from '../models/Session.js';
 import { isEscalationExpired } from '../utils/escalation.js';
-import { isNumericPhone, normalizePhone } from '../utils/phone.js';
+import { isAdminPhone, isNumericPhone, normalizePhone } from '../utils/phone.js';
 import { generateMarketingReply } from './aiService.js';
 
 const MEDIA_FALLBACK_MESSAGE =
@@ -13,8 +13,7 @@ const AI_ERROR_FALLBACK_MESSAGE =
   'Mohon maaf Kak/Bapak/Ibu, sistem asisten otomatis sedang mengalami gangguan sementara. Silakan coba kirim ulang pesan beberapa saat lagi ya.';
 
 async function handleAdminCommand({ senderPhone, text }) {
-  const adminPhone = normalizePhone(process.env.ADMIN_PHONE || '');
-  if (!adminPhone || senderPhone !== adminPhone) {
+  if (!isAdminPhone(senderPhone, process.env.ADMIN_PHONE || '')) {
     return { handled: false };
   }
 
