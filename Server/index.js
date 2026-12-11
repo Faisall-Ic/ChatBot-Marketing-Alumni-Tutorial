@@ -13,6 +13,7 @@ import knowledgeRoutes from './routes/knowledgeRoutes.js';
 import sessionRoutes from './routes/sessionRoutes.js';
 import waRoutes from './routes/waRoutes.js';
 import { handleIncomingMessage } from './services/orchestratorService.js';
+import { messageQueue } from './services/queueService.js';
 import { getSafeWaStatus, initWhatsAppBridge } from './services/waBridge.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -55,6 +56,7 @@ export function createApp() {
         server: 'ok',
         database: dbConnected ? 'connected' : 'disconnected',
         whatsapp: getSafeWaStatus().status,
+        queue: messageQueue.getStats(),
       },
     });
   });

@@ -12,7 +12,7 @@ import {
   makeWASocket,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
-import { parseAdminPhones } from '../utils/phone.js';
+import { messageQueue } from './queueService.js';
 
 dns.setDefaultResultOrder('ipv4first');
 
@@ -104,6 +104,10 @@ function resolveTargetJid(target) {
 
   if (lidJidMap.has(raw)) {
     return lidJidMap.get(raw);
+  }
+
+  if (raw.startsWith('lid:')) {
+    return `${raw.slice('lid:'.length)}@lid`;
   }
 
   const normalized = normalizePhone(raw);
@@ -242,40 +246,34 @@ async function handleSingleMessage(sock, msg) {
 
   if (typeof incomingMessageHandler !== 'function') return;
 
-  const response = await incomingMessageHandler({
-    phone,
-    text: extracted.text,
-    isMedia: extracted.isMedia,
-    pushName: msg.pushName || '',
-  });
-
-  if (!response) return;
-
-  if (typeof response.replyText === 'string' && response.replyText.trim()) {
+  await messageQueue.runSerialized(phone, async () => {
+    let response;
     try {
-      await sendWhatsAppMessage(phone, response.replyText);
+      response = await incomingMessageHandler({
+        phone,
+        text: extracted.text,
+        isMedia: extracted.isMedia,
+        pushName: msg.pushName || '',
+      });
     } catch (err) {
-      console.error('[WhatsApp] Gagal mengirim balasan ke user:', err.message);
+      console.error(
+        `[WhatsApp] Gagal memproses pesan masuk dari ${phone}, ditahan diam-diam di antrian:`,
+        err.message
+      );
+      messageQueue.enqueueInbound({
+        phone,
+        text: extracted.text,
+        isMedia: extracted.isMedia,
+        pushName: msg.pushName || '',
+        error: err.message,
+      });
+      return;
     }
-  }
 
-  if (typeof response.notifyAdminText === 'string' && response.notifyAdminText.trim()) {
-    const adminPhones = parseAdminPhones(process.env.ADMIN_PHONE || '');
-    if (adminPhones.length === 0) {
-      console.warn('[WhatsApp] ADMIN_PHONE kosong/belum diisi; notifikasi admin dilewati.');
-    } else {
-      for (const adminPhone of adminPhones) {
-        try {
-          await sendWhatsAppMessage(adminPhone, response.notifyAdminText);
-        } catch (err) {
-          console.error(
-            `[WhatsApp] Gagal mengirim notifikasi ke admin (${adminPhone}):`,
-            err.message
-          );
-        }
-      }
-    }
-  }
+    if (!response) return;
+
+    await messageQueue.deliverResponse(phone, response);
+  });
 }
 
 /**
@@ -359,6 +357,7 @@ async function connectSocket() {
         botNumber: botNumber || null,
       };
       console.log(`[WhatsApp] Terhubung sebagai ${waState.botNumber || 'unknown'}`);
+      messageQueue.notifyRecovered();
     }
 
     if (connection === 'close') {
@@ -416,5 +415,11 @@ async function connectSocket() {
  */
 export async function startWhatsApp(onIncomingMessage) {
   incomingMessageHandler = onIncomingMessage;
+  messageQueue.configureHandlers({
+    isWhatsAppReady: () => waState.status === 'connected' && Boolean(activeSock),
+    processInbound: onIncomingMessage,
+    sendOutbound: sendWhatsAppMessage,
+  });
+  messageQueue.start();
   await connectSocket();
 }

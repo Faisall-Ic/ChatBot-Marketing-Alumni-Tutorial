@@ -2,4 +2,6 @@ node_modules/
 .env
 auth_info_baileys/
 Server/auth_info_baileys/
+queue_data/
+Server/queue_data/
 
