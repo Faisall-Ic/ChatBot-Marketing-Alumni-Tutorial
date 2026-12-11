@@ -11,3 +11,4 @@ services:
       - TZ=Asia/Jakarta
     volumes:
       - ./Server/auth_info_baileys:/app/auth_info_baileys
+      - ./Server/queue_data:/app/queue_data

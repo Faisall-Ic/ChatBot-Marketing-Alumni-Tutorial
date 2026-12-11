@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { createApp } from '../index.js';
 import BotSetting from '../models/BotSetting.js';
@@ -6,6 +9,7 @@ import ChatLog from '../models/ChatLog.js';
 import Session from '../models/Session.js';
 import { buildChatLogFilter, buildSystemInstruction } from '../services/aiService.js';
 import { handleIncomingMessage } from '../services/orchestratorService.js';
+import { MessageQueue } from '../services/queueService.js';
 import {
   getEscalationTimeoutMs,
   isEscalationExpired,
@@ -474,6 +478,180 @@ describe('orchestratorService', () => {
         else process.env[k] = v;
       }
       await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+});
+
+describe('queueService & silent hold recovery', () => {
+  it('menahan pesan secara diam-diam di antrian inbound saat DB/AI error dan menggabungkan chat susulan', async (t) => {
+    const queue = new MessageQueue({
+      persist: false,
+      backoffStepsMs: [1000, 2000],
+      nowFn: () => 1_700_000_000_000,
+    });
+
+    t.mock.method(Session, 'findOneAndUpdate', async () => {
+      throw new Error('MongoNetworkError: koneksi terputus');
+    });
+
+    const firstRes = await handleIncomingMessage({
+      phone: '081234567890',
+      text: 'Halo min',
+      pushName: 'Raka',
+      queue,
+    });
+    assert.equal(firstRes, null);
+    assert.equal(queue.getStats().inbound, 1);
+
+    const secondRes = await handleIncomingMessage({
+      phone: '081234567890',
+      text: 'Biaya kelas 12 berapa?',
+      pushName: 'Raka',
+      queue,
+    });
+    assert.equal(secondRes, null);
+    assert.equal(queue.getStats().inbound, 1);
+    assert.deepEqual(queue.state.inbound[0].messages, [
+      'Halo min',
+      'Biaya kelas 12 berapa?',
+    ]);
+  });
+
+  it('memproses antrian inbound gabungan saat pulih dan menahan balasan ke outbound jika WA gagal kirim', async () => {
+    let fakeNow = 1_700_000_000_000;
+    let waConnected = false;
+    let sendShouldFail = true;
+    const processedPayloads = [];
+    const sentMessages = [];
+
+    const queue = new MessageQueue({
+      persist: false,
+      backoffStepsMs: [1000, 2000],
+      nowFn: () => fakeNow,
+    });
+
+    queue.configureHandlers({
+      isWhatsAppReady: () => waConnected,
+      processInbound: async (payload) => {
+        processedPayloads.push(payload);
+        return {
+          replyText: 'Halo Kak! Ini rincian biaya kelas 12.',
+          notifyAdminText: null,
+        };
+      },
+      sendOutbound: async (target, text) => {
+        if (sendShouldFail) {
+          throw new Error('Socket WA terputus');
+        }
+        sentMessages.push({ target, text });
+      },
+    });
+
+    queue.enqueueInbound({
+      phone: '6281234567890',
+      text: 'Halo min',
+      pushName: 'Raka',
+      error: 'Gemini 503',
+    });
+    queue.enqueueInbound({
+      phone: '6281234567890',
+      text: 'Biaya kelas 12 berapa?',
+      pushName: 'Raka',
+    });
+
+    // Saat WA belum connected, tidak memanggil AI terlebih dahulu
+    fakeNow += 2000;
+    await queue.flush();
+    assert.equal(processedPayloads.length, 0);
+    assert.equal(queue.getStats().inbound, 1);
+
+    // WA pulih namun kirim gagal -> AI hanya dipanggil 1x, balasan masuk outbound queue
+    waConnected = true;
+    await queue.flush({ force: true });
+    assert.equal(processedPayloads.length, 1);
+    assert.equal(processedPayloads[0].text, 'Halo min\nBiaya kelas 12 berapa?');
+    assert.equal(queue.getStats().inbound, 0);
+    assert.equal(queue.getStats().outbound, 1);
+
+    // Pengiriman WA pulih -> balasan outbound terkirim tanpa memanggil AI lagi
+    sendShouldFail = false;
+    fakeNow += 2000;
+    await queue.flush();
+    assert.equal(processedPayloads.length, 1);
+    assert.equal(queue.getStats().outbound, 0);
+    assert.deepEqual(sentMessages, [
+      {
+        target: '6281234567890',
+        text: 'Halo Kak! Ini rincian biaya kelas 12.',
+      },
+    ]);
+  });
+
+  it('menyimpan dan memuat ulang antrian secara persisten di disk', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alto-queue-test-'));
+    const queueFile = path.join(tmpDir, 'pending-queue.json');
+
+    try {
+      const q1 = new MessageQueue({ filePath: queueFile, persist: true });
+      q1.enqueueInbound({
+        phone: '628999888777',
+        text: 'Jadwal kelas 9 kapan?',
+        error: 'fetch failed',
+      });
+      q1.enqueueOutbound({
+        target: '628999888777',
+        text: 'Balasan tertunda',
+        kind: 'user_reply',
+        error: 'WA disconnected',
+      });
+
+      const q2 = new MessageQueue({ filePath: queueFile, persist: true });
+      assert.equal(q2.getStats().inbound, 1);
+      assert.equal(q2.getStats().outbound, 1);
+      assert.deepEqual(q2.state.inbound[0].messages, ['Jadwal kelas 9 kapan?']);
+      assert.equal(q2.state.outbound[0].text, 'Balasan tertunda');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('menghapus antrian kedaluwarsa secara diam-diam ke user dan membuat alert internal ke admin', async () => {
+    const savedAdmin = process.env.ADMIN_PHONE;
+    process.env.ADMIN_PHONE = '0851-1321-0365,0851-5888-5269';
+
+    try {
+      let fakeNow = 1_700_000_000_000;
+      const queue = new MessageQueue({
+        persist: false,
+        ttlMs: 60 * 60 * 1000,
+        nowFn: () => fakeNow,
+      });
+
+      queue.enqueueInbound({
+        phone: '628111222333',
+        text: 'Halo kak mau tanya biaya',
+        error: 'Sinyal mati',
+      });
+
+      // Lewat 61 menit
+      fakeNow += 61 * 60 * 1000;
+      const summary = await queue.flush();
+
+      assert.equal(summary.inboundExpired, 1);
+      assert.equal(queue.getStats().inbound, 0);
+      // 2 alert internal untuk 2 nomor admin, tidak ada pesan ke nomor user
+      assert.equal(queue.getStats().outbound, 2);
+      assert.equal(
+        queue.state.outbound.every((item) => item.kind === 'admin_notify'),
+        true
+      );
+      assert.equal(
+        queue.state.outbound.some((item) => item.target === '628111222333'),
+        false
+      );
+    } finally {
+      if (savedAdmin === undefined) delete process.env.ADMIN_PHONE;
+      else process.env.ADMIN_PHONE = savedAdmin;
     }
   });
 });

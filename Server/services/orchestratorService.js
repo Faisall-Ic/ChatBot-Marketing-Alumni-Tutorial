@@ -5,12 +5,10 @@ import Session from '../models/Session.js';
 import { isEscalationExpired } from '../utils/escalation.js';
 import { isAdminPhone, isNumericPhone, normalizePhone } from '../utils/phone.js';
 import { generateMarketingReply } from './aiService.js';
+import { messageQueue } from './queueService.js';
 
 const MEDIA_FALLBACK_MESSAGE =
   'Halo Kak/Bapak/Ibu, mohon maaf saat ini asisten otomatis Alumni Tutorial hanya dapat memproses pesan berupa teks saja (belum dapat membaca gambar, stiker, audio, atau dokumen).\n\nSilakan ketik pertanyaan seputar program, biaya, jadwal, atau cara pendaftaran dalam bentuk teks agar bisa langsung dibantu ya!';
-
-const AI_ERROR_FALLBACK_MESSAGE =
-  'Mohon maaf Kak/Bapak/Ibu, sistem asisten otomatis sedang mengalami gangguan sementara. Silakan coba kirim ulang pesan beberapa saat lagi ya.';
 
 async function handleAdminCommand({ senderPhone, text }) {
   if (!isAdminPhone(senderPhone, process.env.ADMIN_PHONE || '')) {
@@ -86,59 +84,104 @@ function buildAdminEscalationNotification({
 }
 
 /**
- * Orkestrator utama pesan WhatsApp masuk dari whatsappService.
+ * Orkestrator utama pesan WhatsApp masuk dari whatsappService atau worker antrian.
  * Mengembalikan { replyText, notifyAdminText } atau null jika bot harus diam.
+ *
+ * Jika terjadi gangguan (Gemini API + fallback error, MongoDB, atau sinyal):
+ * - Pesan live (`fromQueue = false`) ditahan secara diam-diam di antrian inbound
+ *   dan mengembalikan `null` (TIDAK pernah mengirim pesan error ke user).
+ * - Pesan dari antrian (`fromQueue = true`) melempar error agar worker antrian
+ *   menjadwalkan retry backoff otomatis.
  */
 export async function handleIncomingMessage({
   phone,
   text = '',
   isMedia = false,
   pushName = '',
+  fromQueue = false,
+  queue = messageQueue,
 }) {
   const senderPhone = normalizePhone(phone);
   if (!senderPhone) return null;
 
-  if (!isMedia) {
-    const adminCheck = await handleAdminCommand({ senderPhone, text });
-    if (adminCheck.handled) {
-      return adminCheck.result;
-    }
-  }
-
-  if (mongoose.connection.readyState === 1) {
-    const botSetting = await BotSetting.findOne({ key: 'global' }).lean();
-    if (botSetting && botSetting.isBotEnabled === false) {
-      return null;
-    }
-  }
-
-  const now = new Date();
-  const session = await Session.findOneAndUpdate(
-    { phone: senderPhone },
-    {
-      $set: { lastInteractionAt: now },
-      $setOnInsert: { phone: senderPhone, status: 'active' },
-    },
-    { upsert: true, new: true }
-  );
-
-  if (session.status === 'escalated') {
-    if (isEscalationExpired(session, now)) {
-      session.status = 'active';
-      session.escalatedAt = null;
-      session.contextResetAt = now;
-      await session.save();
-    } else {
-      const incomingLog = isMedia ? '[Media non-teks]' : text.trim();
-      if (incomingLog) {
-        await ChatLog.create({
-          phone: senderPhone,
-          role: 'user',
-          message: incomingLog,
-        });
+  if (!isMedia && !fromQueue) {
+    try {
+      const adminCheck = await handleAdminCommand({ senderPhone, text });
+      if (adminCheck.handled) {
+        return adminCheck.result;
       }
+    } catch (error) {
+      console.error('Gagal memproses perintah admin !aktif:', error.message);
       return null;
     }
+  }
+
+  const cleanText = typeof text === 'string' ? text.trim() : '';
+  if (!isMedia && !cleanText) return null;
+
+  // Jika nomor ini masih memiliki pesan tertahan di antrian, gabungkan pesan susulan
+  // ke antrian yang sama agar urutan & konteks tetap rapi dan tidak membalas dobel.
+  if (!fromQueue && queue?.hasPendingInbound?.(senderPhone)) {
+    queue.enqueueInbound({
+      phone: senderPhone,
+      text: isMedia ? '' : cleanText,
+      isMedia,
+      pushName,
+      error: 'Pesan susulan saat pesan sebelumnya masih dalam antrian pemulihan',
+    });
+    return null;
+  }
+
+  let session;
+  const now = new Date();
+  try {
+    if (mongoose.connection.readyState === 1) {
+      const botSetting = await BotSetting.findOne({ key: 'global' }).lean();
+      if (botSetting && botSetting.isBotEnabled === false) {
+        return null;
+      }
+    }
+
+    session = await Session.findOneAndUpdate(
+      { phone: senderPhone },
+      {
+        $set: { lastInteractionAt: now },
+        $setOnInsert: { phone: senderPhone, status: 'active' },
+      },
+      { upsert: true, new: true }
+    );
+
+    if (session.status === 'escalated') {
+      if (isEscalationExpired(session, now)) {
+        session.status = 'active';
+        session.escalatedAt = null;
+        session.contextResetAt = now;
+        await session.save();
+      } else {
+        const incomingLog = isMedia ? '[Media non-teks]' : cleanText;
+        if (incomingLog) {
+          await ChatLog.create({
+            phone: senderPhone,
+            role: 'user',
+            message: incomingLog,
+          });
+        }
+        return null;
+      }
+    }
+  } catch (error) {
+    console.error('Gagal mengakses database/sesi saat memproses pesan:', error.message);
+    if (fromQueue) {
+      throw error;
+    }
+    queue?.enqueueInbound?.({
+      phone: senderPhone,
+      text: isMedia ? '' : cleanText,
+      isMedia,
+      pushName,
+      error: error.message,
+    });
+    return null;
   }
 
   if (isMedia) {
@@ -147,9 +190,6 @@ export async function handleIncomingMessage({
       notifyAdminText: null,
     };
   }
-
-  const cleanText = text.trim();
-  if (!cleanText) return null;
 
   let aiResult;
   try {
@@ -160,24 +200,42 @@ export async function handleIncomingMessage({
       contextResetAt: session.contextResetAt,
     });
   } catch (error) {
-    console.error('Gagal memproses pesan dengan Gemini API:', error.message);
-    return {
-      replyText: AI_ERROR_FALLBACK_MESSAGE,
-      notifyAdminText: null,
-    };
+    console.error(
+      'Gagal memproses pesan dengan Gemini API (ditahan diam-diam di antrian):',
+      error.message
+    );
+    if (fromQueue) {
+      throw error;
+    }
+    queue?.enqueueInbound?.({
+      phone: senderPhone,
+      text: cleanText,
+      isMedia: false,
+      pushName,
+      error: error.message,
+    });
+    return null;
   }
 
-  await ChatLog.insertMany([
-    { phone: senderPhone, role: 'user', message: cleanText },
-    { phone: senderPhone, role: 'model', message: aiResult.reply },
-  ]);
+  try {
+    await ChatLog.insertMany([
+      { phone: senderPhone, role: 'user', message: cleanText },
+      { phone: senderPhone, role: 'model', message: aiResult.reply },
+    ]);
+  } catch (error) {
+    console.warn('Gagal mencatat ChatLog ke MongoDB (balasan tetap dikirim):', error.message);
+  }
 
   if (aiResult.intent === 'escalate') {
-    const escalatedNow = new Date();
-    session.status = 'escalated';
-    session.escalatedAt = escalatedNow;
-    session.lastInteractionAt = escalatedNow;
-    await session.save();
+    try {
+      const escalatedNow = new Date();
+      session.status = 'escalated';
+      session.escalatedAt = escalatedNow;
+      session.lastInteractionAt = escalatedNow;
+      await session.save();
+    } catch (error) {
+      console.warn('Gagal memperbarui status escalated ke MongoDB:', error.message);
+    }
 
     return {
       replyText: aiResult.reply,

@@ -173,13 +173,16 @@ export async function generateMarketingReply({
       lastError = error;
       const isTimeout =
         error?.name === 'TimeoutError' || error?.name === 'AbortError';
+      const isNetworkError = !error?.status;
       const isRecoverable =
-        isTimeout || [404, 429, 503].includes(error?.status);
+        isTimeout ||
+        isNetworkError ||
+        [404, 429, 500, 502, 503, 504].includes(error?.status);
       if (!isRecoverable) {
         throw error;
       }
       console.warn(
-        `Model ${model} gagal (${isTimeout ? 'timeout' : error?.status}), mencoba model fallback...`
+        `Model ${model} gagal (${isTimeout ? 'timeout' : error?.status || error?.message || 'network'}), mencoba model fallback...`
       );
     }
   }

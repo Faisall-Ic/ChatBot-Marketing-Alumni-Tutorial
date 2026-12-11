@@ -66,7 +66,7 @@ async function main() {
       const result = await handleIncomingMessage(payload);
 
       if (!result) {
-        console.log('Bot  > [DIAM — sesi sedang escalated]\n');
+        console.log('Bot  > [DIAM — sesi escalated, bot nonaktif, atau ditahan di antrian]\n');
         continue;
       }
 
