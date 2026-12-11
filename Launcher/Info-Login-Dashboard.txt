@@ -1,0 +1,17 @@
+===================================================
+  INFO LOGIN DASHBOARD CHATBOT ALUMNI TUTORIAL
+===================================================
+
+Alamat Dashboard : http://localhost:5173
+Username         : admin
+Password         : altoadmin2026
+
+---------------------------------------------------
+CATATAN PENTING:
+1. Jangan tutup 2 jendela terminal yang sedang
+   ter-minimize di taskbar ("ALTO ChatBot - SERVER"
+   dan "ALTO ChatBot - CLIENT") selama bot aktif.
+2. Jika halaman web belum muncul saat baru dibuka,
+   tunggu 3-5 detik lalu tekan F5 (Refresh).
+3. Jendela Notepad ini boleh ditutup setelah login.
+===================================================
