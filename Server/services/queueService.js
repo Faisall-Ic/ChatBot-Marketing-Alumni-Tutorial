@@ -9,6 +9,7 @@ const DEFAULT_QUEUE_FILE = path.resolve(__dirname, '../queue_data/pending-queue.
 const DEFAULT_TTL_MINUTES = 60;
 const DEFAULT_POLL_INTERVAL_MS = 10_000;
 const DEFAULT_BACKOFF_STEPS_MS = [15_000, 30_000, 60_000, 120_000];
+const DEFAULT_RECENT_SENT_TTL_MS = 30_000;
 
 export function getQueueTtlMs() {
   const raw = process.env.QUEUE_TTL_MINUTES;
@@ -54,6 +55,7 @@ export class MessageQueue {
         ? options.backoffStepsMs
         : DEFAULT_BACKOFF_STEPS_MS;
     this.pollIntervalMs = options.pollIntervalMs || DEFAULT_POLL_INTERVAL_MS;
+    this.recentSentTtlMs = options.recentSentTtlMs ?? DEFAULT_RECENT_SENT_TTL_MS;
     this.nowFn = options.nowFn || (() => Date.now());
 
     this.state = {
@@ -62,6 +64,7 @@ export class MessageQueue {
     };
     this.phoneChains = new Map();
     this.activePhones = new Set();
+    this.recentSent = new Map();
     this.isFlushing = false;
     this.timer = null;
 
@@ -129,7 +132,36 @@ export class MessageQueue {
 
   clear() {
     this.state = { inbound: [], outbound: [] };
+    this.recentSent.clear();
     this.save();
+  }
+
+  buildSentKey(target, kind, text) {
+    return `${target}|${kind}|${String(text || '').trim()}`;
+  }
+
+  isRecentlySent(target, kind, text) {
+    const key = this.buildSentKey(target, kind, text);
+    const ts = this.recentSent.get(key);
+    if (!ts) return false;
+    if (this.nowFn() - ts < this.recentSentTtlMs) {
+      return true;
+    }
+    this.recentSent.delete(key);
+    return false;
+  }
+
+  markRecentlySent(target, kind, text) {
+    const now = this.nowFn();
+    const key = this.buildSentKey(target, kind, text);
+    this.recentSent.set(key, now);
+    if (this.recentSent.size > 500) {
+      for (const [k, ts] of this.recentSent.entries()) {
+        if (now - ts >= this.recentSentTtlMs) {
+          this.recentSent.delete(k);
+        }
+      }
+    }
   }
 
   getStats() {
@@ -288,7 +320,9 @@ export class MessageQueue {
 
     if (typeof response.replyText === 'string' && response.replyText.trim()) {
       const replyText = response.replyText.trim();
-      if (typeof sendFn !== 'function') {
+      if (this.isRecentlySent(phone, 'user_reply', replyText)) {
+        console.warn(`[Queue] Pengiriman duplikat ke ${phone} dicegah.`);
+      } else if (typeof sendFn !== 'function') {
         this.enqueueOutbound({
           target: phone,
           text: replyText,
@@ -298,6 +332,7 @@ export class MessageQueue {
       } else {
         try {
           await sendFn(phone, replyText);
+          this.markRecentlySent(phone, 'user_reply', replyText);
         } catch (err) {
           console.error(
             `[WhatsApp] Gagal mengirim balasan ke ${phone}, ditahan di antrian outbound:`,
@@ -320,6 +355,9 @@ export class MessageQueue {
         console.warn('[WhatsApp] ADMIN_PHONE kosong/belum diisi; notifikasi admin dilewati.');
       } else {
         for (const adminPhone of adminPhones) {
+          if (this.isRecentlySent(adminPhone, 'admin_notify', notifyText)) {
+            continue;
+          }
           if (typeof sendFn !== 'function') {
             this.enqueueOutbound({
               target: adminPhone,
@@ -331,6 +369,7 @@ export class MessageQueue {
           }
           try {
             await sendFn(adminPhone, notifyText);
+            this.markRecentlySent(adminPhone, 'admin_notify', notifyText);
           } catch (err) {
             console.error(
               `[WhatsApp] Gagal mengirim notifikasi ke admin (${adminPhone}), ditahan di antrian outbound:`,
@@ -419,7 +458,13 @@ export class MessageQueue {
         if (typeof this.handlers.sendOutbound !== 'function') continue;
 
         try {
+          if (this.isRecentlySent(item.target, item.kind, item.text)) {
+            this.state.outbound = this.state.outbound.filter((x) => x.id !== item.id);
+            this.save();
+            continue;
+          }
           await this.handlers.sendOutbound(item.target, item.text);
+          this.markRecentlySent(item.target, item.kind, item.text);
           this.state.outbound = this.state.outbound.filter((x) => x.id !== item.id);
           this.save();
           summary.outboundSent += 1;

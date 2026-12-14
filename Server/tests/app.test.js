@@ -7,14 +7,23 @@ import { createApp } from '../index.js';
 import BotSetting from '../models/BotSetting.js';
 import ChatLog from '../models/ChatLog.js';
 import Session from '../models/Session.js';
-import { buildChatLogFilter, buildSystemInstruction } from '../services/aiService.js';
+import {
+  buildChatLogFilter,
+  buildSystemInstruction,
+  stripRepeatedGreeting,
+} from '../services/aiService.js';
 import { handleIncomingMessage } from '../services/orchestratorService.js';
 import { MessageQueue } from '../services/queueService.js';
 import {
   getEscalationTimeoutMs,
   isEscalationExpired,
 } from '../utils/escalation.js';
-import { calculateHumanTypingDelayMs } from '../services/whatsappService.js';
+import {
+  calculateHumanTypingDelayMs,
+  markMessageProcessed,
+  resetProcessedMessagesForTest,
+  simulateHumanTyping,
+} from '../services/whatsappService.js';
 import {
   isAdminPhone,
   isNumericPhone,
@@ -653,5 +662,92 @@ describe('queueService & silent hold recovery', () => {
       if (savedAdmin === undefined) delete process.env.ADMIN_PHONE;
       else process.env.ADMIN_PHONE = savedAdmin;
     }
+  });
+
+  it('mencegah pengiriman duplikat pada pesan masuk (msg.key.id) maupun balasan outbound berdekatan', async () => {
+    resetProcessedMessagesForTest();
+    assert.equal(markMessageProcessed('BAE5-MSG-001', 1000), true);
+    assert.equal(markMessageProcessed('BAE5-MSG-001', 2000), false);
+    assert.equal(markMessageProcessed('BAE5-MSG-002', 2000), true);
+
+    let sendCount = 0;
+    const queue = new MessageQueue({
+      persist: false,
+      nowFn: () => 1_700_000_000_000,
+    });
+    queue.configureHandlers({
+      sendOutbound: async () => {
+        sendCount += 1;
+      },
+    });
+
+    await queue.deliverResponse('6281234567890', {
+      replyText: 'Halo Kak! Selamat datang di ALTO.',
+      notifyAdminText: null,
+    });
+    await queue.deliverResponse('6281234567890', {
+      replyText: 'Halo Kak! Selamat datang di ALTO.',
+      notifyAdminText: null,
+    });
+
+    assert.equal(sendCount, 1);
+  });
+
+  it('mengirim presence composing secara berkala selama simulasi mengetik lalu paused', async () => {
+    const events = [];
+    const fakeSock = {
+      async presenceSubscribe(jid) {
+        events.push(`subscribe:${jid}`);
+      },
+      async sendPresenceUpdate(state, jid) {
+        events.push(`${state}:${jid}`);
+      },
+    };
+
+    const slept = [];
+    await simulateHumanTyping(
+      fakeSock,
+      ['6281234567890@s.whatsapp.net'],
+      7500,
+      async (ms) => {
+        slept.push(ms);
+      }
+    );
+
+    assert.deepEqual(slept, [3000, 3000, 1500]);
+    assert.deepEqual(events, [
+      'subscribe:6281234567890@s.whatsapp.net',
+      'available:6281234567890@s.whatsapp.net',
+      'composing:6281234567890@s.whatsapp.net',
+      'composing:6281234567890@s.whatsapp.net',
+      'composing:6281234567890@s.whatsapp.net',
+      'paused:6281234567890@s.whatsapp.net',
+    ]);
+  });
+
+  it('menghapus sapaan Halo berulang pada chat lanjutan dan membedakan eskalasi Admin Keuangan vs Admin ALTO', () => {
+    assert.equal(
+      stripRepeatedGreeting('Halo Bapak/Ibu, mohon maaf untuk potongan biaya...', true),
+      'Mohon maaf untuk potongan biaya...'
+    );
+    assert.equal(
+      stripRepeatedGreeting('Halo Kak!\n\nUntuk jadwal kelas 9...', true),
+      'Untuk jadwal kelas 9...'
+    );
+    assert.equal(
+      stripRepeatedGreeting('Halo Kak! Selamat datang di ALTO.', false),
+      'Halo Kak! Selamat datang di ALTO.'
+    );
+    assert.equal(
+      stripRepeatedGreeting('Baik Kak, berikut rincian biayanya:', true),
+      'Baik Kak, berikut rincian biayanya:'
+    );
+
+    const promptContinuing = buildSystemInstruction('1. [promo] Diskon', {
+      isContinuingConversation: true,
+    });
+    assert.match(promptContinuing, /SUDAH BERLANJUT/);
+    assert.match(promptContinuing, /Admin Keuangan Alumni Tutorial/);
+    assert.match(promptContinuing, /Admin Alumni Tutorial/);
   });
 });

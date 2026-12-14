@@ -25,6 +25,9 @@ const TYPING_MIN_MS = 7000;
 const TYPING_MAX_MS = 15000;
 const TYPING_MS_PER_CHAR = 35;
 const TYPING_JITTER_MS = 1000;
+const TYPING_REFRESH_INTERVAL_MS = 3000;
+const PROCESSED_MSG_TTL_MS = 10 * 60 * 1000;
+const PROCESSED_MSG_MAX_SIZE = 2000;
 
 const WRAPPER_KEYS = [
   'ephemeralMessage',
@@ -64,7 +67,54 @@ let waState = {
  */
 const lidJidMap = new Map();
 
+/**
+ * Menyimpan JID obrolan terakhir (termasuk `@lid`) untuk setiap nomor ter-normalisasi
+ * agar presence "mengetik..." dikirim ke JID aktif yang benar di WhatsApp client user.
+ */
+const phoneToChatJid = new Map();
+
+/**
+ * Cache ID pesan masuk (`msg.key.id`) untuk mencegah pemrosesan ganda saat Baileys
+ * melakukan retry dekripsi, reconnect, atau sinkronisasi multi-device.
+ */
+const processedMessageIds = new Map();
+
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Mencatat `msgId` agar tidak diproses dua kali dalam jendela TTL.
+ * Mengembalikan `true` jika pesan baru (boleh diproses), `false` jika duplikat.
+ */
+export function markMessageProcessed(msgId, now = Date.now()) {
+  if (!msgId || typeof msgId !== 'string') return true;
+
+  const existing = processedMessageIds.get(msgId);
+  if (existing && now - existing < PROCESSED_MSG_TTL_MS) {
+    return false;
+  }
+
+  processedMessageIds.set(msgId, now);
+
+  if (processedMessageIds.size > PROCESSED_MSG_MAX_SIZE) {
+    for (const [id, ts] of processedMessageIds.entries()) {
+      if (now - ts >= PROCESSED_MSG_TTL_MS) {
+        processedMessageIds.delete(id);
+      }
+    }
+    while (processedMessageIds.size > PROCESSED_MSG_MAX_SIZE) {
+      const oldestKey = processedMessageIds.keys().next().value;
+      if (!oldestKey) break;
+      processedMessageIds.delete(oldestKey);
+    }
+  }
+
+  return true;
+}
+
+export function resetProcessedMessagesForTest() {
+  processedMessageIds.clear();
+  phoneToChatJid.clear();
+}
 
 /**
  * Menormalisasi nomor telepon atau JID WhatsApp menjadi digit murni berawalan 62 (jika diawali 08).
@@ -137,8 +187,56 @@ export function calculateHumanTypingDelayMs(text = '', randomFn = Math.random) {
 }
 
 /**
+ * Mengirim sinyal presence "mengetik..." secara berkala (refresh tiap ~3 detik)
+ * agar indikator typing di WhatsApp tetap tampil stabil selama jeda mengetik alami.
+ * Error presence diabaikan secara aman agar tidak menggagalkan pengiriman pesan utama.
+ */
+export async function simulateHumanTyping(sock, jids, typingMs, delayFn = delay) {
+  const uniqueJids = [...new Set((Array.isArray(jids) ? jids : [jids]).filter(Boolean))];
+  if (!sock || uniqueJids.length === 0) {
+    await delayFn(typingMs);
+    return;
+  }
+
+  const safePresence = async (state, targetJid) => {
+    try {
+      if (typeof sock.sendPresenceUpdate === 'function') {
+        await sock.sendPresenceUpdate(state, targetJid);
+      }
+    } catch {
+      // Abaikan error presence agar tidak memblokir pengiriman pesan teks utama.
+    }
+  };
+
+  for (const targetJid of uniqueJids) {
+    try {
+      if (typeof sock.presenceSubscribe === 'function') {
+        await sock.presenceSubscribe(targetJid);
+      }
+    } catch {
+      // Abaikan jika subscribe presence gagal.
+    }
+    await safePresence('available', targetJid);
+  }
+
+  let remaining = Math.max(0, Number(typingMs) || 0);
+  while (remaining > 0) {
+    for (const targetJid of uniqueJids) {
+      await safePresence('composing', targetJid);
+    }
+    const chunkMs = Math.min(TYPING_REFRESH_INTERVAL_MS, remaining);
+    await delayFn(chunkMs);
+    remaining -= chunkMs;
+  }
+
+  for (const targetJid of uniqueJids) {
+    await safePresence('paused', targetJid);
+  }
+}
+
+/**
  * Mengirim pesan teks WhatsApp dengan simulasi pengetikan alami
- * (jeda baca singkat -> composing -> jeda proporsional panjang teks -> paused -> send).
+ * (jeda baca singkat -> available + composing berkala -> paused -> send).
  * @param {string} target Nomor HP, key LID, atau JID WhatsApp tujuan
  * @param {string} text Isi pesan teks
  */
@@ -148,15 +246,18 @@ export async function sendWhatsAppMessage(target, text) {
   }
 
   const jid = resolveTargetJid(target);
+  const normalizedKey = normalizePhone(target);
+  const cachedChatJid =
+    phoneToChatJid.get(target) || (normalizedKey ? phoneToChatJid.get(normalizedKey) : null);
+  const presenceJids = cachedChatJid && cachedChatJid !== jid ? [cachedChatJid, jid] : [jid];
+
   const preTypingMs =
     PRE_TYPING_MIN_MS +
     Math.floor(Math.random() * (PRE_TYPING_MAX_MS - PRE_TYPING_MIN_MS + 1));
   const typingMs = calculateHumanTypingDelayMs(text);
 
   await delay(preTypingMs);
-  await activeSock.sendPresenceUpdate('composing', jid);
-  await delay(typingMs);
-  await activeSock.sendPresenceUpdate('paused', jid);
+  await simulateHumanTyping(activeSock, presenceJids, typingMs);
   await activeSock.sendMessage(jid, { text });
 }
 
@@ -230,8 +331,14 @@ async function resolveSenderPhone(sock, msg, remoteJid) {
  * Memproses satu pesan masuk dan mengeksekusi instruksi balasan / notifikasi admin secara terpisah.
  */
 async function handleSingleMessage(sock, msg) {
+  if (sock !== activeSock) return;
   if (!msg?.message) return;
   if (msg.key?.fromMe === true) return;
+
+  const msgId = msg.key?.id;
+  if (msgId && !markMessageProcessed(msgId)) {
+    return;
+  }
 
   const remoteJid = msg.key?.remoteJid || '';
   const isAllowedChat =
@@ -243,6 +350,8 @@ async function handleSingleMessage(sock, msg) {
 
   const phone = await resolveSenderPhone(sock, msg, remoteJid);
   if (!phone) return;
+
+  phoneToChatJid.set(phone, remoteJid);
 
   if (typeof incomingMessageHandler !== 'function') return;
 
@@ -271,6 +380,10 @@ async function handleSingleMessage(sock, msg) {
     }
 
     if (!response) return;
+
+    if (typeof sock.readMessages === 'function' && msg.key) {
+      sock.readMessages([msg.key]).catch(() => {});
+    }
 
     await messageQueue.deliverResponse(phone, response);
   });
@@ -328,6 +441,7 @@ async function connectSocket() {
   const sock = makeWASocket({
     auth: state,
     browser: Browsers.macOS('Chrome'),
+    markOnlineOnConnect: true,
     logger: pino({ level: 'silent' }),
     ...(version ? { version } : {}),
   });
@@ -397,6 +511,7 @@ async function connectSocket() {
   });
 
   sock.ev.on('messages.upsert', async (upsert) => {
+    if (sock !== activeSock) return;
     if (upsert.type !== 'notify') return;
 
     for (const msg of upsert.messages || []) {
