@@ -12,6 +12,8 @@ import {
   makeWASocket,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
+import { MessageDebouncer } from '../utils/messageDebouncer.js';
+import { isAdminPhone } from '../utils/phone.js';
 import { messageQueue } from './queueService.js';
 
 dns.setDefaultResultOrder('ipv4first');
@@ -78,6 +80,12 @@ const phoneToChatJid = new Map();
  * melakukan retry dekripsi, reconnect, atau sinkronisasi multi-device.
  */
 const processedMessageIds = new Map();
+
+/**
+ * Buffer burst chat per nomor (default 4.5 detik) agar chat double / ralat typo
+ * digabung dan hanya menghasilkan satu balasan utuh.
+ */
+const incomingDebouncer = new MessageDebouncer();
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -328,7 +336,59 @@ async function resolveSenderPhone(sock, msg, remoteJid) {
 }
 
 /**
- * Memproses satu pesan masuk dan mengeksekusi instruksi balasan / notifikasi admin secara terpisah.
+ * Memproses satu batch pesan (hasil gabungan burst/debounce) secara berurutan per nomor.
+ */
+async function processCombinedIncomingBatch({
+  phone,
+  text,
+  isMedia,
+  pushName,
+  msgKeys = [],
+  meta,
+}) {
+  if (typeof incomingMessageHandler !== 'function') return;
+
+  const sock = meta?.sock || activeSock;
+
+  await messageQueue.runSerialized(phone, async () => {
+    let response;
+    try {
+      response = await incomingMessageHandler({
+        phone,
+        text,
+        isMedia,
+        pushName,
+      });
+    } catch (err) {
+      console.error(
+        `[WhatsApp] Gagal memproses pesan masuk dari ${phone}, ditahan diam-diam di antrian:`,
+        err.message
+      );
+      messageQueue.enqueueInbound({
+        phone,
+        text,
+        isMedia,
+        pushName,
+        error: err.message,
+      });
+      return;
+    }
+
+    if (!response) return;
+
+    if (sock && typeof sock.readMessages === 'function' && msgKeys.length > 0) {
+      sock.readMessages(msgKeys).catch(() => {});
+    }
+
+    await messageQueue.deliverResponse(phone, response);
+  });
+}
+
+incomingDebouncer.setFlushHandler(processCombinedIncomingBatch);
+
+/**
+ * Memproses satu pesan masuk: melakukan deduplikasi ID pesan, lalu meneruskannya
+ * ke debouncer (atau langsung eksekusi untuk perintah admin !aktif).
  */
 async function handleSingleMessage(sock, msg) {
   if (sock !== activeSock) return;
@@ -355,37 +415,19 @@ async function handleSingleMessage(sock, msg) {
 
   if (typeof incomingMessageHandler !== 'function') return;
 
-  await messageQueue.runSerialized(phone, async () => {
-    let response;
-    try {
-      response = await incomingMessageHandler({
-        phone,
-        text: extracted.text,
-        isMedia: extracted.isMedia,
-        pushName: msg.pushName || '',
-      });
-    } catch (err) {
-      console.error(
-        `[WhatsApp] Gagal memproses pesan masuk dari ${phone}, ditahan diam-diam di antrian:`,
-        err.message
-      );
-      messageQueue.enqueueInbound({
-        phone,
-        text: extracted.text,
-        isMedia: extracted.isMedia,
-        pushName: msg.pushName || '',
-        error: err.message,
-      });
-      return;
-    }
+  const isAdminCmd =
+    !extracted.isMedia &&
+    isAdminPhone(phone, process.env.ADMIN_PHONE || '') &&
+    /^!aktif\b/i.test((extracted.text || '').trim());
 
-    if (!response) return;
-
-    if (typeof sock.readMessages === 'function' && msg.key) {
-      sock.readMessages([msg.key]).catch(() => {});
-    }
-
-    await messageQueue.deliverResponse(phone, response);
+  incomingDebouncer.push({
+    phone,
+    text: extracted.text,
+    isMedia: extracted.isMedia,
+    pushName: msg.pushName || '',
+    msgKey: msg.key || null,
+    meta: { sock },
+    immediate: isAdminCmd,
   });
 }
 
