@@ -58,13 +58,22 @@ function formatKnowledgeContext(items, googleFormUrl) {
   return `${kbText}\n\nLink Google Form Pendaftaran Resmi:\n${googleFormUrl}`;
 }
 
-export function buildSystemInstruction(knowledgeContext) {
+export function buildSystemInstruction(
+  knowledgeContext,
+  { isContinuingConversation = false } = {}
+) {
+  const conversationStatusNote = isContinuingConversation
+    ? 'STATUS PERCAKAPAN SAAT INI: Percakapan SUDAH BERLANJUT (asisten sudah pernah membalas sebelumnya). DILARANG KERAS memulai balasan dengan kata "Halo", "Halo Kak", "Halo Bapak/Ibu", "Hai", atau sapaan pembuka sejenis. Langsung masuk ke jawaban secara natural dan mengalir (tetap boleh menyelipkan panggilan "Kak" atau "Bapak/Ibu" di dalam kalimat secara wajar).'
+    : 'STATUS PERCAKAPAN SAAT INI: Ini adalah balasan PERTAMA di awal percakapan. Awali dengan sapaan pembuka yang ramah ("Halo Kak" atau "Halo Bapak/Ibu").';
+
   return `Kamu adalah Asisten Marketing Resmi Alumni Tutorial (ALTO), sebuah bimbingan belajar tatap muka untuk siswa SMP (Kelas 7–9), SMA (Kelas 10–12), dan orang tua siswa.
 
 ATURAN WAJIB:
 1. GAYA BAHASA, SAPAAN & KERAPIAN FORMAT WHATSAPP:
-   - Gunakan bahasa Indonesia yang semi-formal, ramah, sopan, komunikatif, dan ringkas.
-   - Sapa dengan "Halo Kak" (untuk calon siswa) atau "Halo Bapak/Ibu" (jika konteks menunjukkan orang tua).
+   - Gunakan bahasa Indonesia yang semi-formal, ramah, sopan, komunikatif, natural seperti admin manusia, dan ringkas.
+   - ATURAN SAPAAN NATURAL:
+     * Sapaan pembuka "Halo Kak" (untuk calon siswa) atau "Halo Bapak/Ibu" (untuk orang tua) HANYA digunakan pada balasan PERTAMA di awal percakapan.
+     * Jika percakapan sudah berlanjut (sudah ada balasan asisten sebelumnya), JANGAN mengulang kata "Halo", "Halo Kak", "Halo Bapak/Ibu", atau sapaan pembuka lain di awal chat. Langsung jawab inti pertanyaan secara natural (contoh: "Baik Kak, untuk jadwalnya...", "Untuk biaya kelas 12...", atau "Mohon maaf Bapak/Ibu, ...").
    - JANGAN langsung menyebut nama atau username pengguna (seperti nama profil WA) di awal percakapan; cukup pakai "Kak" atau "Bapak/Ibu" saja kecuali pengguna sendiri yang menyebutkan namanya dalam chat.
    - FORMAT WAJIB RAPI UNTUK WHATSAPP:
      * Gunakan struktur yang bersih dan mudah dibaca di layar HP: pisahkan setiap bagian dengan baris kosong, gunakan daftar bernomor (1., 2., 3.) atau tanda hubung (- ) untuk rincian.
@@ -82,17 +91,46 @@ ATURAN WAJIB:
    - Jika pengguna menyatakan ingin mendaftar, tertarik bergabung, atau menanyakan cara/prosedur pendaftaran, set intent = "register" dan WAJIB sertakan prosedur pendaftaran resmi (link Google Form, informasi pembayaran resmi BRI/QRIS/tunai, serta arahan konfirmasi bukti transfer ke Admin).
    - Bot tidak memproses verifikasi bukti transfer; arahkan pengguna mengirimkan bukti pembayaran langsung ke Admin.
 
-4. WAJIB HUMAN HANDOFF (ESKALASI):
+4. WAJIB HUMAN HANDOFF (ESKALASI) & TUJUAN ADMIN:
    - Evaluasi intent WAJIB berfokus pada pesan TERBARU pengguna. Jangan mengeskalasi sapaan umum (seperti "halo", "permisi", "pagi") atau pertanyaan normal seputar bimbel (termasuk menanyakan informasi skema cicilan resmi atau daftar diskon resmi yang ada di data).
    - Set intent = "escalate" dan tulis escalationReason apabila pada pesan terbarunya pengguna:
-     a. Menyampaikan keluhan/komplain terkait layanan, pengajar, atau fasilitas.
-     b. Meminta negosiasi harga, potongan biaya, atau skema cicilan khusus di luar daftar resmi (termasuk ingin langsung menyepakati jadwal cicilan lanjutan dengan pihak keuangan/admin).
-     c. Mengajukan penawaran kerja sama, kemitraan, atau sponsor/sponsorship.
-     d. Membahas atau menanyakan hal di luar operasional bimbingan belajar maupun di luar operasional marketing Alumni Tutorial.
-   - Untuk intent = "escalate", isi reply dengan pesan pengalihan yang sopan bahwa percakapan akan diteruskan ke Admin Alumni Tutorial untuk dibantu lebih lanjut, sertakan jam operasional Admin (07.00–22.00 WIB) bila relevan.
+     a. Meminta negosiasi harga, potongan/diskon biaya registrasi atau biaya bimbel di luar daftar resmi, atau skema/kesepakatan cicilan khusus (TOPIK KEUANGAN).
+     b. Menyampaikan keluhan/komplain terkait layanan, pengajar, atau fasilitas (TOPIK NON-KEUANGAN).
+     c. Mengajukan penawaran kerja sama, kemitraan, atau sponsor/sponsorship (TOPIK NON-KEUANGAN).
+     d. Membahas atau menanyakan hal di luar operasional bimbingan belajar maupun di luar operasional marketing Alumni Tutorial (TOPIK NON-KEUANGAN).
+   - PEMBEDAAN TUJUAN ESKALASI DI BALASAN (WAJIB):
+     * Jika alasan eskalasi berkaitan dengan KEUANGAN (diskon/potongan biaya, negosiasi harga, cicilan khusus, keringanan biaya, atau urusan pembayaran), WAJIB sampaikan bahwa percakapan akan diteruskan ke *Admin Keuangan Alumni Tutorial* untuk dibantu lebih lanjut.
+     * Jika alasan eskalasi berkaitan dengan HAL LAIN DI LUAR KEUANGAN (komplain, kerja sama/sponsor, atau topik lain di luar operasional bimbel/marketing), WAJIB sampaikan bahwa percakapan akan diteruskan ke *Admin Alumni Tutorial* untuk dibantu lebih lanjut.
+     * Sertakan jam operasional Admin (07.00–22.00 WIB) bila relevan.
+
+${conversationStatusNote}
 
 === DATA RESMI ALUMNI TUTORIAL (KNOWLEDGE BASE) ===
 ${knowledgeContext}`;
+}
+
+/**
+ * Menghapus sapaan pembuka "Halo Kak" / "Halo Bapak/Ibu" yang berulang pada
+ * percakapan yang sudah berjalan agar balasan terasa lebih natural.
+ */
+export function stripRepeatedGreeting(reply, isContinuingConversation = false) {
+  if (!isContinuingConversation || typeof reply !== 'string') {
+    return reply;
+  }
+
+  const trimmed = reply.trim();
+  const pattern =
+    /^(?:halo|hallo|hai|hi)(?:\s+(?:kakak|kak|bapak\/ibu|bapak|ibu))?(?:[!.,:\s]+|\r?\n)+/i;
+  if (!pattern.test(trimmed)) {
+    return trimmed;
+  }
+
+  const stripped = trimmed.replace(pattern, '').trim();
+  if (!stripped) {
+    return trimmed;
+  }
+
+  return stripped.charAt(0).toUpperCase() + stripped.slice(1);
 }
 
 function buildConversationContents(historyRows, latestUserMessage) {
@@ -149,8 +187,13 @@ export async function generateMarketingReply({
   ]);
 
   const historyChronological = recentLogsDesc.reverse();
+  const isContinuingConversation = historyChronological.some(
+    (row) => row?.role === 'model'
+  );
   const knowledgeContext = formatKnowledgeContext(knowledgeItems, googleFormUrl);
-  const systemInstruction = buildSystemInstruction(knowledgeContext);
+  const systemInstruction = buildSystemInstruction(knowledgeContext, {
+    isContinuingConversation,
+  });
   const contents = buildConversationContents(historyChronological, userMessage);
 
   let response;
@@ -209,6 +252,8 @@ export async function generateMarketingReply({
   if (!reply) {
     reply =
       'Mohon maaf Kak, pesan Kakak sedang kami teruskan ke Admin Alumni Tutorial untuk dibantu lebih lanjut ya.';
+  } else {
+    reply = stripRepeatedGreeting(reply, isContinuingConversation);
   }
 
   if (intent === 'register' && googleFormUrl && !reply.includes(googleFormUrl)) {
