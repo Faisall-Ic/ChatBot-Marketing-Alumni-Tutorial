@@ -10,6 +10,7 @@ import Session from '../models/Session.js';
 import {
   buildChatLogFilter,
   buildSystemInstruction,
+  isRecentModelReply,
   stripRepeatedGreeting,
 } from '../services/aiService.js';
 import { handleIncomingMessage } from '../services/orchestratorService.js';
@@ -18,6 +19,7 @@ import {
   getEscalationTimeoutMs,
   isEscalationExpired,
 } from '../utils/escalation.js';
+import { MessageDebouncer } from '../utils/messageDebouncer.js';
 import {
   calculateHumanTypingDelayMs,
   markMessageProcessed,
@@ -749,5 +751,77 @@ describe('queueService & silent hold recovery', () => {
     assert.match(promptContinuing, /SUDAH BERLANJUT/);
     assert.match(promptContinuing, /Admin Keuangan Alumni Tutorial/);
     assert.match(promptContinuing, /Admin Alumni Tutorial/);
+  });
+
+  it('mereset penggunaan sapaan Halo Kak otomatis setelah jeda 8 jam sejak balasan terakhir', () => {
+    const t0700 = new Date('2026-12-15T07:00:00+07:00');
+    const t0730 = new Date('2026-12-15T07:30:00+07:00');
+    const t1459 = new Date('2026-12-15T14:59:00+07:00');
+    const t1500 = new Date('2026-12-15T15:00:00+07:00');
+    const t2000 = new Date('2026-12-15T20:00:00+07:00');
+
+    // Belum pernah dibalas -> pakai Halo Kak (isRecent = false)
+    assert.equal(isRecentModelReply([], t0700, 8), false);
+
+    const logsFrom0700 = [
+      { role: 'user', message: 'Halo', createdAt: t0700 },
+      { role: 'model', message: 'Halo Kak!', createdAt: t0700 },
+    ];
+
+    // 30 menit & 7 jam 59 menit kemudian -> masih berlanjut (tanpa Halo Kak)
+    assert.equal(isRecentModelReply(logsFrom0700, t0730, 8), true);
+    assert.equal(isRecentModelReply(logsFrom0700, t1459, 8), true);
+
+    // Tepat 8 jam (15:00) & jam 20:00 (13 jam kemudian) -> reset, pakai Halo Kak lagi
+    assert.equal(isRecentModelReply(logsFrom0700, t1500, 8), false);
+    assert.equal(isRecentModelReply(logsFrom0700, t2000, 8), false);
+  });
+
+  it('menggabungkan chat beruntun/ralat typo dalam satu batch via MessageDebouncer', async () => {
+    const flushed = [];
+    const debouncer = new MessageDebouncer({
+      debounceMs: 40,
+      maxWaitMs: 200,
+      onFlush: async (batch) => {
+        flushed.push(batch);
+      },
+    });
+
+    try {
+      debouncer.push({
+        phone: '6281234567890',
+        text: 'Ada program apa saja di alyo',
+        pushName: 'Dina',
+        msgKey: { id: 'm1' },
+      });
+      debouncer.push({
+        phone: '6281234567890',
+        text: 'Alto',
+        pushName: 'Dina',
+        msgKey: { id: 'm2' },
+      });
+
+      // Belum langsung diproses sebelum jeda debounce selesai
+      assert.equal(flushed.length, 0);
+
+      await new Promise((resolve) => setTimeout(resolve, 90));
+
+      assert.equal(flushed.length, 1);
+      assert.equal(flushed[0].text, 'Ada program apa saja di alyo\nAlto');
+      assert.equal(flushed[0].isMedia, false);
+      assert.deepEqual(flushed[0].msgKeys, [{ id: 'm1' }, { id: 'm2' }]);
+
+      // Mode immediate (untuk perintah admin !aktif) langsung flush tanpa menunggu
+      debouncer.push({
+        phone: '6285113210365',
+        text: '!aktif 6281234567890',
+        immediate: true,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(flushed.length, 2);
+      assert.equal(flushed[1].text, '!aktif 6281234567890');
+    } finally {
+      debouncer.clearAll();
+    }
   });
 });

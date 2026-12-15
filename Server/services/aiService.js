@@ -3,6 +3,51 @@ import ChatLog from '../models/ChatLog.js';
 import KnowledgeBase from '../models/KnowledgeBase.js';
 
 const CHAT_HISTORY_LIMIT = 8;
+const DEFAULT_GREETING_RESET_HOURS = 8;
+
+export function getGreetingResetHours() {
+  const raw = process.env.GREETING_RESET_HOURS;
+  if (raw === undefined || raw === '') {
+    return DEFAULT_GREETING_RESET_HOURS;
+  }
+  const hours = Number(raw);
+  if (!Number.isFinite(hours) || hours <= 0) {
+    return DEFAULT_GREETING_RESET_HOURS;
+  }
+  return hours;
+}
+
+/**
+ * Mengecek apakah asisten sudah pernah membalas dalam rentang waktu reset sapaan
+ * (default 8 jam terakhir). Jika sudah >= 8 jam sejak balasan terakhir, return `false`
+ * agar sapaan pembuka "Halo Kak" / "Halo Bapak/Ibu" dipakai kembali.
+ */
+export function isRecentModelReply(
+  historyRows = [],
+  now = new Date(),
+  resetHours = getGreetingResetHours()
+) {
+  let latestModelTime = null;
+
+  for (const row of historyRows) {
+    if (row?.role !== 'model') continue;
+    if (!row.createdAt) {
+      return true;
+    }
+    const ts = new Date(row.createdAt).getTime();
+    if (!Number.isFinite(ts)) continue;
+    if (latestModelTime === null || ts > latestModelTime) {
+      latestModelTime = ts;
+    }
+  }
+
+  if (latestModelTime === null) {
+    return false;
+  }
+
+  const resetMs = resetHours * 60 * 60 * 1000;
+  return now.getTime() - latestModelTime < resetMs;
+}
 
 const RESPONSE_SCHEMA = {
   type: Type.OBJECT,
@@ -72,8 +117,10 @@ ATURAN WAJIB:
 1. GAYA BAHASA, SAPAAN & KERAPIAN FORMAT WHATSAPP:
    - Gunakan bahasa Indonesia yang semi-formal, ramah, sopan, komunikatif, natural seperti admin manusia, dan ringkas.
    - ATURAN SAPAAN NATURAL:
-     * Sapaan pembuka "Halo Kak" (untuk calon siswa) atau "Halo Bapak/Ibu" (untuk orang tua) HANYA digunakan pada balasan PERTAMA di awal percakapan.
-     * Jika percakapan sudah berlanjut (sudah ada balasan asisten sebelumnya), JANGAN mengulang kata "Halo", "Halo Kak", "Halo Bapak/Ibu", atau sapaan pembuka lain di awal chat. Langsung jawab inti pertanyaan secara natural (contoh: "Baik Kak, untuk jadwalnya...", "Untuk biaya kelas 12...", atau "Mohon maaf Bapak/Ibu, ...").
+     * Sapaan pembuka "Halo Kak" (untuk calon siswa) atau "Halo Bapak/Ibu" (untuk orang tua) HANYA digunakan pada balasan PERTAMA di awal percakapan atau setelah jeda lama (>= 8 jam sejak balasan terakhir).
+     * Jika percakapan masih berlanjut (dalam rentang < 8 jam sejak balasan terakhir), JANGAN mengulang kata "Halo", "Halo Kak", "Halo Bapak/Ibu", atau sapaan pembuka lain di awal chat. Langsung jawab inti pertanyaan secara natural (contoh: "Baik Kak, untuk jadwalnya...", "Untuk biaya kelas 12...", atau "Mohon maaf Bapak/Ibu, ...").
+   - MEMAHAMI CHAT BERUNTUN / RALAT TYPO:
+     * Jika pesan pengguna terdiri dari beberapa baris pendek (misalnya pecahan beberapa chat sekaligus atau ralat typo seperti "alyo" diikuti "Alto"), pahami semuanya sebagai satu kesatuan pertanyaan dan jawab tuntas dalam satu balasan saja tanpa mengulang informasi.
    - JANGAN langsung menyebut nama atau username pengguna (seperti nama profil WA) di awal percakapan; cukup pakai "Kak" atau "Bapak/Ibu" saja kecuali pengguna sendiri yang menyebutkan namanya dalam chat.
    - FORMAT WAJIB RAPI UNTUK WHATSAPP:
      * Gunakan struktur yang bersih dan mudah dibaca di layar HP: pisahkan setiap bagian dengan baris kosong, gunakan daftar bernomor (1., 2., 3.) atau tanda hubung (- ) untuk rincian.
@@ -187,9 +234,7 @@ export async function generateMarketingReply({
   ]);
 
   const historyChronological = recentLogsDesc.reverse();
-  const isContinuingConversation = historyChronological.some(
-    (row) => row?.role === 'model'
-  );
+  const isContinuingConversation = isRecentModelReply(historyChronological);
   const knowledgeContext = formatKnowledgeContext(knowledgeItems, googleFormUrl);
   const systemInstruction = buildSystemInstruction(knowledgeContext, {
     isContinuingConversation,
